@@ -2,8 +2,8 @@
  * Internal Merkle-Damgard hash utils.
  * @module
  */
-import { setU64FromNum } from "./_u64.js";
-import { abytes, aexists, aoutput, createView } from "./utils.js";
+import { setU64FromNum } from './_u64.js';
+import { abool, abytes, aexists, anumber, aoutput, createView } from './utils.js';
 /**
  * Shared 32-bit conditional boolean primitive reused by SHA-256, SHA-1, and MD5 `F`.
  * Returns bits from `b` when `a` is set, otherwise from `c`.
@@ -70,6 +70,10 @@ export class HashMD {
     pos = 0;
     destroyed = false;
     constructor(blockLen, outputLen, padOffset, isLE) {
+        anumber(blockLen, 'blockLen');
+        anumber(outputLen, 'outputLen');
+        anumber(padOffset, 'padOffset');
+        abool(isLE, 'isLE');
         this.blockLen = blockLen;
         this.outputLen = outputLen;
         this.padOffset = padOffset;
@@ -88,6 +92,17 @@ export class HashMD {
             // Fast path only when there is no buffered partial block: `take === blockLen` implies
             // `this.pos === 0`, so we can process full blocks directly from the input view.
             if (take === blockLen) {
+                // A lone full block (e.g. HMAC's key pad) is cheaper to copy through the internal buffer
+                // than to wrap in a fresh DataView. Wipe the copy: it may be key material. The byteLength
+                // check keeps the DataView RangeError for inputs whose `length` overstates their bytes.
+                if (len - pos < 2 * blockLen && data.byteLength - pos >= blockLen) {
+                    buffer.set(len === blockLen ? data : data.subarray(pos, pos + blockLen));
+                    this.process(view, 0);
+                    buffer.fill(0);
+                    pos += blockLen;
+                    processed = true;
+                    continue;
+                }
                 const dataView = createView(data);
                 for (; blockLen <= len - pos; pos += blockLen)
                     this.process(dataView, pos);
@@ -139,8 +154,6 @@ export class HashMD {
         // The final block above is processed outside update(), so the shared message-schedule
         // buffers (e.g. SHA256_W) would otherwise retain input-derived words after digest().
         this.roundClean();
-        // digest() passes our own `buffer` as `out`; reuse its cached view instead of allocating one.
-        const oview = out === buffer ? view : createView(out);
         const len = this.outputLen;
         // NOTE: we do division by 4 later, which must be fused in single op with modulo by JIT
         const outLen = len / 4;
@@ -148,8 +161,22 @@ export class HashMD {
         // Subclass-misconfiguration invariant: outputLen must be 32-bit aligned and fit the state.
         if (len % 4 || outLen > state.length)
             throw new Error('invalid outputLen');
-        for (let i = 0; i < outLen; i++)
-            oview.setUint32(4 * i, state[i], isLE);
+        // Plain byte stores: a DataView over `out` would be a fresh allocation on every digest.
+        for (let i = 0, p = 0; i < outLen; i++, p += 4) {
+            const w = state[i];
+            if (isLE) {
+                out[p] = w;
+                out[p + 1] = w >>> 8;
+                out[p + 2] = w >>> 16;
+                out[p + 3] = w >>> 24;
+            }
+            else {
+                out[p] = w >>> 24;
+                out[p + 1] = w >>> 16;
+                out[p + 2] = w >>> 8;
+                out[p + 3] = w;
+            }
+        }
     }
     digest() {
         const { buffer, outputLen } = this;
@@ -180,12 +207,42 @@ export class HashMD {
  * Initial SHA-2 state: fractional parts of square roots of first 16 primes 2..53.
  * Check out `test/misc/sha2-gen-iv.js` for recomputation guide.
  */
+/**
+ * Derives the first 32 fractional bits of `fn(p)` for the first `out.length` primes `p`, verified
+ * against a 32-bit rolling checksum (`31 * h + w`) so a broken root implementation fails fast.
+ * @param out - destination typed array to fill
+ * @param fn - root function (`Math.sqrt` or `Math.cbrt`)
+ * @param check - expected 32-bit signed polynomial checksum over the derived words
+ * @returns The filled `out` array.
+ * @throws If the derived words fail the integrity checksum. {@link Error}
+ * @example
+ * ```ts
+ * import { _primeRoots } from '@noble/hashes/_md.js';
+ * const iv = _primeRoots(new Uint32Array(8), Math.sqrt, -1516613119);
+ * ```
+ * @internal
+ */
+export function _primeRoots(out, fn, check) {
+    let h = 0;
+    for (let p = 2, i = 0; i < out.length; p++) {
+        let d = 2;
+        while (p % d)
+            d++;
+        if (d === p) {
+            const w = ((fn(p) % 1) * 2 ** 32) | 0;
+            out[i++] = w;
+            h = ((h << 5) - h + w) | 0;
+        }
+    }
+    if (h !== check)
+        throw new Error('invalid SHA2 constants');
+    return out;
+}
 /** Initial SHA256 state from RFC 6234 §6.1: the first 32 bits of the fractional parts of the
  * square roots of the first eight prime numbers. Exported as a shared table; callers must treat
  * it as read-only because constructors copy words from it by index. */
-export const SHA256_IV = /* @__PURE__ */ Uint32Array.from([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-]);
+export const SHA256_IV = /* @__PURE__ */ _primeRoots(
+/* @__PURE__ */ new Uint32Array(8), Math.sqrt, -1516613119);
 /** Initial SHA224 state `H(0)` from RFC 6234 §6.1. Exported as a shared table; callers must
  * treat it as read-only because constructors copy words from it by index. */
 export const SHA224_IV = /* @__PURE__ */ Uint32Array.from([

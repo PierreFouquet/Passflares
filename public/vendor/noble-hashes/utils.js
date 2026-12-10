@@ -22,6 +22,7 @@ export function isBytes(a) {
 // Shared error-message prefix builder. Only called on throw paths, so assert
 // success paths never pay for the string concatenation.
 const atitle = (title) => (title ? `"${title}" ` : '');
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 /**
  * Asserts something is a non-negative integer.
  * @param n - number to validate
@@ -41,6 +42,26 @@ export function anumber(n, title = '') {
     if (!Number.isSafeInteger(n) || n < 0)
         throw new RangeError(atitle(title) + 'expected integer >= 0, got ' + n);
     return n;
+}
+/**
+ * Validates an output length for APIs that allocate their own output.
+ * @param length - Requested number of bytes.
+ * @param title - Argument name used in errors.
+ * @returns The validated length.
+ * @throws If the length is not a number. {@link TypeError}
+ * @throws If the length is invalid or reaches 512 MiB. {@link RangeError}
+ * @example
+ * ```ts
+ * import { _checkOutputLength } from '@noble/hashes/utils.js';
+ * const out = new Uint8Array(_checkOutputLength(32));
+ * ```
+ * @internal
+ */
+export function _checkOutputLength(length, title = 'outputLen') {
+    anumber(length, title);
+    if (length >= 2 ** 29)
+        throw new RangeError(atitle(title) + 'expected fewer than 2^29 bytes');
+    return length;
 }
 /**
  * Asserts something is a boolean.
@@ -123,6 +144,8 @@ export function copyBytes(bytes) {
 export function ahash(h) {
     if (typeof h !== 'function' || typeof h.create !== 'function')
         throw new TypeError('expected hash wrapped by utils.createHasher');
+    if (Object.prototype.hasOwnProperty.call(h, 'tupleMode') && h.tupleMode)
+        throw new TypeError('expected a byte-stream hash');
     anumber(h.outputLen);
     anumber(h.blockLen);
     // HMAC and KDF callers treat these as real byte lengths; allowing zero lets fake wrappers pass
@@ -130,24 +153,33 @@ export function ahash(h) {
     if (h.outputLen < 1 || h.blockLen < 1)
         throw new Error('hash blockLen / outputLen must be >= 1');
 }
+// Brand check via the built-in tag: plain, null-prototype, class-instance, cross-realm and Proxy
+// objects all report "[object Object]"; exotic built-ins (Date, Map, RegExp, Error, Promise, boxed
+// primitives, ArrayBuffer, typed arrays, arguments...) report their own tag and are rejected
+// instead of being silently treated as an empty options object.
 const aobject = (value, label) => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value))
-        throw new TypeError((label === 'object' ? '' : `"${label}" `) + 'expected object, got type=' + typeof value);
+    if (value === null ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        Object.prototype.toString.call(value) !== '[object Object]')
+        throw new TypeError(atitle(label === 'object' ? '' : label) + 'expected object, got type=' + typeof value);
 };
 const aopts = (value, label) => {
     aobject(value, label);
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null)
-        throw new TypeError(`"${label}" expected plain object`);
+    // Prototype does not matter (class instances, null-prototype and cross-realm objects are
+    // fine); known keys are checked one by one in checkOpts() instead.
+    if (ArrayBuffer.isView(value))
+        throw new TypeError(`"${label}" expected object, got ArrayBuffer view`);
     // Object.assign() treats an own "__proto__" source key as a write to the target's legacy
     // prototype setter. Reject it before merging so inherited option values cannot be injected.
-    if (Object.hasOwn(value, '__proto__'))
+    if (hasOwn(value, '__proto__'))
         throw new TypeError(`"${label}.__proto__" is not allowed`);
 };
 /**
  * Asserts a hash instance has not been destroyed or finished.
  * @param instance - hash instance to validate
  * @param checkFinished - whether to reject finalized instances
+ * @throws If `checkFinished` is not a boolean. {@link TypeError}
  * @throws If the hash instance has already been destroyed or finalized. {@link Error}
  * @example
  * Validate that a hash instance is still usable.
@@ -161,6 +193,9 @@ const aopts = (value, label) => {
 export function aexists(instance, checkFinished = true) {
     // Runs on every update()/digestInto(); the flags are library-owned booleans, so only their
     // truthiness is checked - re-validating their type per call was pure hot-path overhead.
+    // `checkFinished` is caller-provided, so it must still be a real boolean.
+    if (checkFinished !== true && checkFinished !== false)
+        throw new TypeError('"checkFinished" expected boolean, got type=' + typeof checkFinished);
     if (instance.destroyed)
         throw new Error('hash was destroyed');
     if (checkFinished && instance.finished)
@@ -218,6 +253,15 @@ export function u8(arr) {
  */
 export function u32(arr) {
     return new Uint32Array(arr.buffer, arr.byteOffset, Math.floor(arr.byteLength / 4));
+}
+/**
+ * Signed word view for SHA-3 and scrypt. Keep byte lengths full-width for large inputs.
+ * @param arr - source view with a four-byte-aligned offset
+ * @returns Signed view over the complete words in the source.
+ * @internal
+ */
+export function _i32(arr) {
+    return new Int32Array(arr.buffer, arr.byteOffset, Math.floor(arr.byteLength / 4));
 }
 /**
  * Zeroizes typed arrays in place. Warning: JS provides no guarantees.
@@ -359,12 +403,19 @@ export function bytesToHex(bytes) {
     // @ts-ignore
     if (hasHexBuiltin)
         return bytes.toHex();
-    // pre-caching improves the speed 6x
+    // `hex += hexes[byte]` per byte would keep millions of tiny string pieces alive for large
+    // inputs. Joining 4096 bytes at a time adds one flat string per batch instead.
+    // for-of (not an index loop) throws TypeError on detached buffers instead of returning ''.
+    const batch = [];
     let hex = '';
-    for (let i = 0; i < bytes.length; i++) {
-        hex += hexes[bytes[i]];
+    for (const byte of bytes) {
+        batch.push(hexes[byte]);
+        if (batch.length === 4096) {
+            hex += batch.join('');
+            batch.length = 0;
+        }
     }
-    return hex;
+    return hex + batch.join('');
 }
 // Strict ASCII nibble parser: non-ASCII hex lookalikes are rejected as undefined.
 // ASCII codes: '0'..'9' = 48..57, 'A'..'F' = 65..70, 'a'..'f' = 97..102.
@@ -568,8 +619,7 @@ export const validateObject = (object, fields = {}, optFields = {}, title = 'obj
         const val = object[fieldName];
         // Runtime objects such as Field instances intentionally satisfy required method slots
         // via their shared prototype.
-        if (!Object.hasOwn(object, fieldName) &&
-            (isOpt ? val !== undefined : expectedType !== 'function')) {
+        if (!hasOwn(object, fieldName) && (isOpt ? val !== undefined : expectedType !== 'function')) {
             throw new TypeError(`${label} is invalid: expected own property`);
         }
         if (isOpt && val === undefined)
@@ -587,6 +637,9 @@ export const validateObject = (object, fields = {}, optFields = {}, title = 'obj
  * @param defaults - base option object
  * @param opts - user overrides
  * @param title - label included in thrown override errors
+ * @param keys - extra option keys the caller reads (besides `defaults` keys). Each must be an own
+ *   property of `opts` if present; values inherited from `Object.prototype` are ignored and other
+ *   inherited values throw.
  * @returns Fresh merged option object with a null prototype.
  * @throws On wrong argument types. {@link TypeError}
  * @example
@@ -595,14 +648,186 @@ export const validateObject = (object, fields = {}, optFields = {}, title = 'obj
  * checkOpts({ dkLen: 32 }, { asyncTick: 10 });
  * ```
  */
-export function checkOpts(defaults, opts, title = 'opts') {
+export function checkOpts(defaults, opts, title = 'opts', keys = []) {
     aopts(defaults, 'defaults');
     if (opts !== undefined)
         aopts(opts, title);
     // Callers read optional fields directly, so omitted values must not fall through to ambient
     // Object.prototype pollution (for example a forged `dkLen` changing SHAKE's default output).
     const merged = Object.assign(Object.create(null), defaults, opts);
+    if (opts === undefined)
+        return merged;
+    // Fast path: a plain / null-prototype object can only inherit from Object.prototype, whose
+    // values Object.assign() already skipped (pollution ignored). Only own non-enumerable keys remain.
+    const proto = Object.getPrototypeOf(opts);
+    if ((proto === Object.prototype || proto === null) &&
+        Object.getOwnPropertyNames(opts).length === Object.keys(opts).length)
+        return merged;
+    for (const k of keys.concat(Object.keys(defaults))) {
+        // Object.assign() only copies own enumerable keys: pick up own non-enumerable ones too.
+        if (hasOwn(opts, k)) {
+            if (!Object.prototype.propertyIsEnumerable.call(opts, k))
+                merged[k] = opts[k];
+        }
+        else if (k in opts) {
+            // Reject inherited option keys unless they come from polluted Object.prototype.
+            for (let p = proto; p !== null; p = Object.getPrototypeOf(p)) {
+                if (!hasOwn(p, k))
+                    continue;
+                if (p === Object.prototype)
+                    break; // pollution: ignore
+                throw new TypeError(`"${k}" option must be an own property`);
+            }
+        }
+    }
     return merged;
+}
+/**
+ * Absorbs a message and digests it, destroying the owned instance if either step throws.
+ * @param hash - Owned hash instance.
+ * @param message - Message to absorb.
+ * @returns Digest bytes.
+ * @example
+ * ```ts
+ * import { sha256 } from '@noble/hashes/sha2.js';
+ * import { _hashOnce } from '@noble/hashes/utils.js';
+ * const digest = _hashOnce(sha256.create(), Uint8Array.of(1));
+ * ```
+ * @internal
+ */
+export function _hashOnce(hash, message) {
+    try {
+        // Fail on an unusable output length (e.g. a huge XOF dkLen) before absorbing a possibly
+        // large message, instead of hashing it all and only then rejecting the allocation.
+        _checkOutputLength(hash.outputLen);
+        return hash.update(message).digest();
+    }
+    catch (error) {
+        hash.destroy();
+        throw error;
+    }
+}
+/**
+ * Allocates and fills an owned digest buffer, wiping it and the hash on failure.
+ * @param hash - Hash instance to finalize.
+ * @returns Digest bytes.
+ * @throws If the digest size has the wrong type. {@link TypeError}
+ * @throws If the digest size is out of range. {@link RangeError}
+ * @example
+ * ```ts
+ * import { shake128 } from '@noble/hashes/sha3.js';
+ * import { _digestOutput } from '@noble/hashes/utils.js';
+ * const digest = _digestOutput(shake128.create().update(Uint8Array.of(1)));
+ * ```
+ * @internal
+ */
+export function _digestOutput(hash) {
+    let out;
+    try {
+        out = new Uint8Array(_checkOutputLength(hash.outputLen));
+        hash.digestInto(out);
+        return out;
+    }
+    catch (error) {
+        if (out)
+            clean(out);
+        hash.destroy();
+        throw error;
+    }
+}
+/**
+ * Wraps a stateful hash with a bounded direct path for ordinary byte arrays.
+ * Algorithm-specific padding, scratch leasing, reentry, and cleanup remain inside `direct`.
+ * @param stateful - Existing createHasher-compatible fallback.
+ * @param maxLen - Largest input length accepted by the direct path, inclusive.
+ * @param direct - Closed short-input implementation.
+ * @param onlyDefaultOpts - Whether any supplied options object must use the stateful path.
+ * @returns Frozen callable hash with the stateful wrapper's public metadata.
+ * @example
+ * Wrap a one-block implementation whose padding accepts at most 55 input bytes.
+ * ```ts
+ * const hash = _wrapShortHash(stateful, 55, direct);
+ * ```
+ */
+export function _wrapShortHash(stateful, maxLen, direct, onlyDefaultOpts = false) {
+    const U8_PROTOTYPE = Uint8Array.prototype;
+    const GET_PROTOTYPE = Object.getPrototypeOf;
+    const IS_VIEW = ArrayBuffer.isView;
+    const HAS_OWN = Object.prototype.hasOwnProperty;
+    const GET_TAG = Object.getOwnPropertyDescriptor(GET_PROTOTYPE(U8_PROTOTYPE), Symbol.toStringTag).get;
+    const oneShot = (msg, opts) => 
+    // These intrinsic checks cannot invoke input-controlled code: Proxies fail isView before
+    // getPrototypeOf, while subclasses, Buffer, cross-realm views, and forged metadata stay on the
+    // stateful path. Passing all checks guarantees a plain Uint8Array, so abytes(msg) is skipped.
+    (onlyDefaultOpts && opts !== undefined) ||
+        !IS_VIEW(msg) ||
+        GET_PROTOTYPE(msg) !== U8_PROTOTYPE ||
+        GET_TAG.call(msg) !== 'Uint8Array' ||
+        HAS_OWN.call(msg, 'length') ||
+        HAS_OWN.call(msg, 'buffer') ||
+        HAS_OWN.call(msg, 'byteOffset') ||
+        HAS_OWN.call(msg, 'byteLength') ||
+        msg.length > maxLen
+        ? stateful(msg, opts)
+        : direct(msg, msg.length);
+    return Object.freeze(Object.assign(oneShot, stateful));
+}
+function _initHasher(hashC, hashCons, info) {
+    const tmp = hashCons(undefined);
+    hashC.outputLen = tmp.outputLen;
+    hashC.blockLen = tmp.blockLen;
+    hashC.canXOF = tmp.canXOF;
+    hashC.create = (opts) => hashCons(opts);
+    if (info)
+        Object.assign(hashC, info);
+    return Object.freeze(hashC);
+}
+/**
+ * Internal factory for library-owned fixed-output hashes with static metadata and `outputLen`.
+ * Avoids pulling `checkOpts` and `_checkOutputLength` into tree-shaken bundles.
+ * @param hashCons - hash constructor or factory
+ * @param info - library-owned metadata such as DER OID
+ * @returns Frozen callable hash wrapper with `.create()`.
+ * @example
+ * ```ts
+ * import { _createHasher } from '@noble/hashes/utils.js';
+ * import { sha256 } from '@noble/hashes/sha2.js';
+ * const wrapped = _createHasher(sha256.create);
+ * wrapped(new Uint8Array([1]));
+ * ```
+ * @internal
+ */
+export function _createHasher(hashCons, info) {
+    const hashC = (msg, opts) => {
+        const h = hashCons(opts);
+        try {
+            return h.update(msg).digest();
+        }
+        catch (error) {
+            h.destroy();
+            throw error;
+        }
+    };
+    return _initHasher(hashC, hashCons, info);
+}
+/**
+ * Internal factory for library-owned XOF / variable-output hashes. Validates `outputLen` before
+ * absorbing input via `_hashOnce`, without pulling public `createHasher`'s `info` checks.
+ * @param hashCons - hash constructor or factory
+ * @param info - library-owned metadata such as DER OID
+ * @returns Frozen callable hash wrapper with `.create()`.
+ * @example
+ * ```ts
+ * import { _createXOFHasher } from '@noble/hashes/utils.js';
+ * import { shake128 } from '@noble/hashes/sha3.js';
+ * const wrapped = _createXOFHasher(shake128.create);
+ * wrapped(new Uint8Array([1]));
+ * ```
+ * @internal
+ */
+export function _createXOFHasher(hashCons, info) {
+    const hashC = (msg, opts) => _hashOnce(hashCons(opts), msg);
+    return _initHasher(hashC, hashCons, info);
 }
 /**
  * Creates a callable hash function from a stateful class constructor.
@@ -625,17 +850,8 @@ export function checkOpts(defaults, opts, title = 'opts') {
 export function createHasher(hashCons, info = {}) {
     if (typeof hashCons !== 'function')
         throw new TypeError('"hashCons" expected function, got type=' + typeof hashCons);
-    info = checkOpts({}, info, 'info');
-    const hashC = (msg, opts) => hashCons(opts)
-        .update(msg)
-        .digest();
-    const tmp = hashCons(undefined);
-    hashC.outputLen = tmp.outputLen;
-    hashC.blockLen = tmp.blockLen;
-    hashC.canXOF = tmp.canXOF;
-    hashC.create = (opts) => hashCons(opts);
-    Object.assign(hashC, info);
-    return Object.freeze(hashC);
+    info = checkOpts({}, info, 'info', ['oid']);
+    return _createXOFHasher(hashCons, info);
 }
 /**
  * Cryptographically secure PRNG backed by `crypto.getRandomValues`.
