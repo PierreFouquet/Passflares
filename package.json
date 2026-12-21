@@ -27,21 +27,21 @@
     "node": ">=26.12.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261209.1",
-    "@playwright/test": "^1.66.0",
-    "@stryker-mutator/core": "^10.1.1",
-    "@stryker-mutator/vitest-runner": "^10.1.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@playwright/test": "^1.66.1",
+    "@stryker-mutator/core": "^10.2.0",
+    "@stryker-mutator/vitest-runner": "^10.2.0",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "happy-dom": "^21.0.4",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vitest": "^5.0.5",
-    "wrangler": "^4.173.1"
+    "wrangler": "^4.176.0"
   },
   "dependencies": {
-    "@noble/hashes": "^2.5.0",
+    "@noble/hashes": "^2.5.1",
     "itty-router": "^5.0.24",
     "jsonwebtoken": "^9.0.3",
     "otpauth": "^9.6.0",

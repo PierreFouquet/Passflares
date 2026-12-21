@@ -6,7 +6,7 @@
 import { BSIGMA, G1s, G2s } from './_blake.js';
 import { SHA256_IV } from './_md.js';
 // prettier-ignore
-import { _createHasher, _wrapShortHash, abytes, aexists, anumber, aoutput, checkOpts, clean, copyBytes, swap32IfBE, swap8IfBE, u32 } from './utils.js';
+import { _createHasher, _wrapShortHash, abytes, aexists, anumber, aoutput, checkOpts, clean, copyBytes, isLE, swap32IfBE, swap8IfBE, u32 } from './utils.js';
 // Option keys read by the BLAKE2 constructors.
 const B2_KEYS = ['dkLen', 'key', 'salt', 'personalization'];
 // Same IV words as `SHA512_IV`, stored as signed Int32Array LE low/high halves for int32 loads.
@@ -31,8 +31,12 @@ function checkBlake2Opts(outputLen, opts = {}, keyLen, saltLen, persLen) {
         throw new Error('"dkLen" must be 1..' + keyLen + ', got ' + outputLen);
     const { key, salt, personalization } = opts;
     // This API uses `undefined` for the RFC 7693 `kk = 0` case, so a provided key must be non-empty.
-    if (key !== undefined && (key.length < 1 || key.length > keyLen))
-        throw new Error('"key" expected to be undefined or of length=1..' + keyLen);
+    if (key !== undefined) {
+        // Validate the type before reading `.length`: null/number keys must get the abytes() error.
+        abytes(key, undefined, 'key');
+        if (key.length < 1 || key.length > keyLen)
+            throw new Error('"key" expected to be undefined or of length=1..' + keyLen);
+    }
     if (salt !== undefined)
         abytes(salt, saltLen, 'salt');
     if (personalization !== undefined)
@@ -81,15 +85,14 @@ export class _BLAKE2 {
             }
             const take = Math.min(blockLen - this.pos, len - pos);
             const dataOffset = offset + pos;
-            // Zero-copy only for full, 4-byte-aligned, non-final blocks.
-            if (take === blockLen && !(dataOffset % 4) && pos + take < len) {
+            // Zero-copy only on LE for full, 4-byte-aligned, non-final blocks:
+            // on BE, byte-swapping a view over `data.buffer` would mutate caller/shared memory in place.
+            if (isLE && take === blockLen && !(dataOffset % 4) && pos + take < len) {
                 const data32 = new this.words(buf, dataOffset, Math.floor((len - pos) / 4));
-                swapWordsIfBE(data32);
                 for (let pos32 = 0; pos + blockLen < len; pos32 += buffer32.length, pos += blockLen) {
                     this.length += blockLen;
                     this.compress(data32, pos32, false);
                 }
-                swapWordsIfBE(data32);
                 continue;
             }
             // When the whole input is buffered in one go (common for short messages), passing `data`
